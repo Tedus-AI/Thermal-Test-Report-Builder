@@ -1101,6 +1101,83 @@ const assert = (cond, msg, detail) => { if (!cond) throw new Error(msg + (detail
     assert(r.addChecked && JSON.stringify(r.comps) === JSON.stringify([['CH1', '72'], ['CH2', '77.5']]), 'components created, corrected by +2°C', r);
   });
 
+  await T('資料不完整（未填規格 / 未量測 / 最高 Ta 未量測）不會顯示為 PASS，並列出缺哪幾顆', async (page) => {
+    const r = await page.evaluate(async () => {
+      const ok = () => comp('PA-1', { ta_25: '50', ta_55: '80' });
+      const result = async (comps, tas = [25, 55]) => {
+        await useDb({ thermal_reports: { A: report('A', { 0: { id: 'd1', ...dataPage(0, comps, tas) }, 1: { type: 'conclusion', order: 1, data: {} } }) } });
+        await openReport('A');
+        selectPage(1);
+        const o = computeOverallResult();
+        const box = document.createElement('div');
+        box.innerHTML = buildVirtualPages().map(v => v.html).join('');
+        await renderHomepage();
+        return { status: o.status, value: document.querySelector('.concl-overall .concl-overall-value').textContent, count: document.querySelector('.concl-count').textContent,
+                 pdf: box.textContent.replace(/\s+/g, ' '), card: (document.querySelector('.hp-result') || {}).textContent || '', badges: state.pages.map(p => (pageBadge(p) || {}).text || ''),
+                 draft: buildConclusionDraft().join('\n') };
+      };
+      return {
+        full: await result([ok(), comp('PA-2', { ta_55: '80' })]),                                   // only the lower Ta is missing
+        gaps: await result([ok(), comp('NoSpec', { ta_25: '60', ta_55: '150' }, ''), comp('LowTa', { ta_25: '60' }), comp('None', {})]),
+        warn: await result([comp('PA-1', { ta_55: '105' }), comp('NoSpec', { ta_55: '60' }, '')]),
+        fail: await result([comp('PA-1', { ta_55: '120' }), comp('NoSpec', { ta_55: '60' }, '')]),
+        blankRow: await result([ok(), comp('', {}, ''), comp('Off', {}, '', '0.90', { disabled: true })]),
+        nothing: await result([comp('PA-1', {}), comp('NoSpec', {}, '')]),
+      };
+    });
+    assert(r.full.status === 'pass' && r.full.card === '✓ PASS' && r.full.badges.join() === '✓,PASS', 'highest Ta measured → PASS', r.full);
+    const g = r.gaps;
+    assert(g.status === 'incomplete' && /資料不完整/.test(g.value) && /資料不完整/.test(g.card) && !/PASS/.test(g.value + g.card + g.badges.join()), 'never PASS with missing data', g);
+    assert(/共 4 顆/.test(g.count) && ['NoSpec（未填規格）', 'LowTa（Ta 55°C 未量測）', 'None（未量測）'].every(t => g.count.includes(t) && g.pdf.includes(t) && g.draft.includes(t)), 'missing components are named (page, PDF, draft)', g);
+    assert(g.badges.join() === '1/4,缺3' && /1 Pass/.test(g.draft), 'badges', g);
+    assert(r.warn.status === 'incomplete' && r.fail.status === 'fail' && /FAIL/.test(r.fail.value) && /NoSpec（未填規格）/.test(r.fail.count), 'Fail stays Fail; a warning with gaps is not a conditional pass', { warn: r.warn, fail: r.fail });
+    assert(r.blankRow.status === 'pass' && r.nothing.status === 'none', 'empty rows and disconnected components do not count; nothing measured = not judged yet', { b: r.blankRow, n: r.nothing });
+  });
+
+  await T('Margin 剛好在 0% / 10% 不受浮點誤差影響；四捨五入後看不出差別時多顯示一位小數', async (page) => {
+    const r = await page.evaluate(() => {
+      const one = (spec, der, tc) => { const c = computeComponent({ tc_spec: spec, derating: der, readings: { ta_55: tc } }, [55]); return [c.status, fmtMargin(c.worst.marginPct)]; };
+      let wrong = 0, n = 0;
+      for (let spec = 60; spec <= 150; spec++) for (const der of [80, 85, 90, 95, 100]) for (let tc = 300; tc <= 1500; tc++) {
+        // exact integer arithmetic: derated = spec·der / 100, tc / 10
+        const m = spec * der - tc * 10, want = m < 0 ? 'fail' : m * 10 >= spec * der ? 'pass' : 'warn';
+        n++; if (computeComponent({ tc_spec: String(spec), derating: String(der / 100), readings: { ta_55: String(tc / 10) } }, [55]).status !== want) wrong++;
+      }
+      const all = [{ component_name: 'X', source_page: 'p', source_uid: 'u', tas: [55], tc_derated: 100, readingAt: () => 57.1 }];
+      const sim = t => simRowValues({ source_page: 'p', source_uid: 'u', sim_tc: t }, [{ ...all[0], readingAt: () => 105.3 }], 55);
+      return { zero: one('72', '0.85', '61.2'), ten: one('80', '0.85', '61.2'), below: one('135', '0.85', '114.8'), near: one('125', '0.90', '101.29'), wrong, n, sim: [sim('110.33').judge, sim('100.27').judge] };
+    });
+    assert(r.zero.join() === 'warn,0.0%' && r.ten.join() === 'pass,10.0%', 'exactly at the limits', r);
+    assert(r.below.join() === 'fail,-0.04%' && r.near.join() === 'warn,9.96%', 'the shown margin agrees with the verdict', r);
+    assert(r.wrong === 0 && r.n > 500000 && r.sim.join() === 'good,good', 'every 0.1°C step', r);
+  });
+
+  await T('記錄器 CSV：°F 檔案換算成 °C 後才填入（標題、單位列、儲存格單位）', async (page) => {
+    const csv = loggerCsvText(['PA-1', 'Ambient'], (tag, k, i) => tag === 'Ambient' ? 131 : 185 + (i % 2 ? 0.9 : -0.9)).replace(/\(C\)/g, '(F)');
+    const r = await page.evaluate(async (csv) => {
+      const rows = (f) => Array.from({ length: 30 }, (_, i) => `13:${String(i).padStart(2, '0')}:00,` + f(i)).join('\n');
+      const v = t => { const p = loggerCsv.parse(t); return { v: p.rows[0].v, units: p.channels.map(c => c.unit), f: p.fahrenheit }; };
+      const parsed = {
+        unitsRow: v('Time,CH1,CH2\n,degF,degC\n' + rows(() => '185,60')),
+        cells: v('Time,CH1,CH2\n' + rows(() => '185.0 °F,60')),
+        celsius: v('Time,CH1 (C),CH2\n' + rows(() => '85,60')),
+      };
+      await useDb({ thermal_reports: { A: report('A', { 0: dataPage(0, [comp('PA-1', {})]) }) } });
+      await openReport('A');
+      showLoggerImportModal(state.pages[0], new File([csv], 'f.csv'));
+      await sleep(300);
+      const text = document.getElementById('lg-root').textContent, ta = document.getElementById('lg-ta').value;
+      document.getElementById('lg-apply').click();
+      await flushAllSaves();
+      const d = disk().thermal_reports.A.pages['0'].data;
+      return { parsed, text, ta, reading: d.components[0].readings.ta_55, last: d.logger_last.ta_55 };
+    }, csv);
+    assert(JSON.stringify(r.parsed.unitsRow) === JSON.stringify({ v: [85, 60], units: ['°C', 'degC'], f: 1 }) && r.parsed.cells.v.join() === '85,60' && r.parsed.cells.f === 1, 'units row / cell units', r.parsed);
+    assert(r.parsed.celsius.v.join() === '85,60' && r.parsed.celsius.f === 0, '°C untouched', r.parsed);
+    assert(r.reading === '85' && r.ta === 'ta_55' && r.last.ambient === 55 && !r.last.unstable.length, 'filled in °C, Ta from the converted ambient, spread judged in °C', r);
+    assert(/2 個通道的單位是 °F，已換算成 °C/.test(r.text), 'the conversion is shown', r.text);
+  });
+
   await T('loggerCsv.parse：分號 / 逗號小數、跨午夜、錯誤值', async (page) => {
     const r = await page.evaluate(() => {
       const semi = loggerCsv.parse('Zeit;A;B\n23:59:30;25,5;OVER\n00:00:00;25,7;30,1\n00:00:30;25,9;30,3');
@@ -1273,7 +1350,7 @@ const assert = (cond, msg, detail) => { if (!cond) throw new Error(msg + (detail
     const want = ['1:1 顆元件未命名', '1:1 顆元件未填 Tc Spec，無法判定', '2:比對頁尚未選取元件', '3:結論未填寫', '3:1 顆 Fail / Warning 元件未列入 Compliance Summary', '0:封面沒有產品圖片'];
     assert(want.every(w => r.checks.includes(w)), 'check items', r.checks);
     assert(/報告檢查：\d+ 項待確認/.test(r.head) && r.active === 2 && r.modalGone, 'picker + jump', r);
-    assert(r.badgeAfter === '✓', 'badge refreshed', r.badgeAfter);
+    assert(r.badgeAfter === '2/3', 'badge refreshed (NS has no spec: not all Pass)', r.badgeAfter);
   });
 
   await T('新增報告：標準架構 / 以既有報告為範本（清空量測值、連結指向新頁）', async (page) => {

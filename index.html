@@ -1069,8 +1069,8 @@
     .concl-reopen-btn { color: #b45309 !important; border-color: #fcd34d !important; }
     .concl-overall-pass    { background: rgba(34,197,94,0.10);  border-color: rgba(34,197,94,0.35); }
     .concl-overall-pass .concl-overall-value    { color: #15803d; }
-    .concl-overall-warning { background: rgba(250,204,21,0.14); border-color: rgba(202,138,4,0.35); }
-    .concl-overall-warning .concl-overall-value { color: #a16207; }
+    .concl-overall-warning, .concl-overall-incomplete { background: rgba(250,204,21,0.14); border-color: rgba(202,138,4,0.35); }
+    .concl-overall-warning .concl-overall-value, .concl-overall-incomplete .concl-overall-value { color: #a16207; }
     .concl-overall-fail    { background: rgba(239,68,68,0.10);  border-color: rgba(239,68,68,0.35); }
     .concl-overall-fail .concl-overall-value    { color: #b91c1c; }
     .concl-overall-none .concl-overall-value    { color: rgba(15,23,42,0.45); }
@@ -3695,7 +3695,7 @@
     .hp-count { font-size: 11px; color: var(--text-placeholder); margin-left: auto; }
     .hp-result { display: inline-block; font-size: 10px; font-weight: 700; font-family: var(--font-mono); padding: 2px 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15); color: var(--d-300); }
     .hp-result-fail { color: #fca5a5; background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.4); }
-    .hp-result-warning { color: #fcd34d; background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); }
+    .hp-result-warning, .hp-result-incomplete { color: #fcd34d; background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); }
     .hp-result-pass { color: #86efac; background: rgba(34,197,94,0.10); border-color: rgba(34,197,94,0.35); }
     .hp-conflict { display: inline-block; font-size: 10px; padding: 2px 8px; border-radius: 10px; color: #fdba74; background: rgba(249,115,22,0.12); border: 1px solid rgba(249,115,22,0.4); }
     .hp-card-pages { font-size: 11px; color: var(--text-placeholder); }
@@ -8177,6 +8177,9 @@
       return isNaN(n) ? '' : String(n);
     }
 
+    // Binary fractions leave noise in the last digits (72 × 0.85 = 61.199999999999996), which
+    // must not decide a value that is exactly on a limit.
+    const round6 = v => Math.round(v * 1e6) / 1e6;
     function marginStatus(pct) {
       return pct >= MARGIN_PASS_PCT ? 'pass' : pct >= 0 ? 'warn' : 'fail';
     }
@@ -8185,7 +8188,7 @@
       const tcSpec = parseTemp(comp.tc_spec);
       let derating = parseTemp(comp.derating);
       if (!(derating > 0)) derating = 0.9;
-      const derated = tcSpec > 0 ? tcSpec * derating : NaN;
+      const derated = tcSpec > 0 ? round6(tcSpec * derating) : NaN;
       const disabled = !!comp.disabled;
       let worst = null, maxCell = null;
       const cells = (tas || []).map(ta => {
@@ -8194,8 +8197,8 @@
         const tc = parseTemp(raw);
         let marginPct = NaN, marginC = NaN, status = 'none';
         if (!disabled && !isNaN(tc) && derated > 0) {
-          marginC = derated - tc;
-          marginPct = marginC / derated * 100;
+          marginC = round6(derated - tc);
+          marginPct = round6(marginC / derated * 100);
           status = marginStatus(marginPct);
         }
         const cell = { ta, key, raw, tc, marginPct, marginC, status };
@@ -8204,8 +8207,14 @@
         return cell;
       });
       const status = disabled ? 'disabled' : (worst ? worst.status : 'none');
-      return { tcSpec, derating, derated, disabled, cells, worst, maxCell, status };
+      // What keeps this component from being judged completely: 'spec' (no Tc Spec), 'unmeasured', or 'top' — not
+      // measured at the highest Ta, the hardest condition (a gap at a lower Ta only does not question a Pass).
+      const topCell = cells.reduce((a, c) => (!a || Number(c.ta) > Number(a.ta) ? c : a), null);
+      const blank = !String(comp.name || '').trim() && !(tcSpec > 0) && cells.every(c => isNaN(c.tc));   // row not filled in yet
+      const gap = disabled || blank ? '' : !(derated > 0) ? 'spec' : !worst ? 'unmeasured' : isNaN(topCell.tc) ? 'top' : '';
+      return { tcSpec, derating, derated, disabled, blank, cells, worst, maxCell, topCell, status, gap };
     }
+    const gapText = calc => calc.gap === 'spec' ? '未填規格' : calc.gap === 'unmeasured' ? '未量測' : calc.gap === 'top' ? `Ta ${calc.topCell.ta}°C 未量測` : '';
 
     // P/F column (binary per the spec: any Ta with Margin < 0 → Fail).
     function passFailOf(calc) {
@@ -8217,6 +8226,14 @@
 
     const fmt1 = v => (typeof v === 'number' && isFinite(v)) ? v.toFixed(1) : '—';
     const fmtPct = v => (typeof v === 'number' && isFinite(v)) ? v.toFixed(1) + '%' : '—';
+    // Margin %: one decimal, or more when rounding would show it on the other side of a limit
+    // (9.96% is a Warning and must not read "10.0%").
+    function fmtMargin(v) {
+      if (!(typeof v === 'number' && isFinite(v))) return '—';
+      let d = 1;
+      while (d < 4 && marginStatus(parseFloat(v.toFixed(d))) !== marginStatus(v)) d++;
+      return v.toFixed(d) + '%';
+    }
     const fmtDeltaC = v => (typeof v === 'number' && isFinite(v)) ? 'ΔT ' + v.toFixed(1) + '°C' : '';
 
     // Components of every data page, grouped per page, with computed values.
@@ -8353,9 +8370,9 @@
       }
       if (!isNaN(out.measTc) && compareTa !== null) out.measDT = out.measTc - compareTa;
       if (!isNaN(simTc) && !isNaN(out.measTc)) {
-        out.devC = simTc - out.measTc;
+        out.devC = round6(simTc - out.measTc);
         // A non-positive rise means the reading is at/below ambient — no % basis.
-        if (out.measDT > 0) out.devPct = out.devC / out.measDT * 100;
+        if (out.measDT > 0) out.devPct = round6(out.devC / out.measDT * 100);
         const a = Math.abs(out.devC);
         const p = isNaN(out.devPct) ? Infinity : Math.abs(out.devPct);
         out.judge = (p <= SIM_DEV_GOOD_PCT || a <= SIM_DEV_GOOD_C) ? 'good'
@@ -8383,26 +8400,31 @@
       let marginPct = NaN, marginC = NaN, verdict = 'none';
       if (m.disabled) verdict = 'disabled';
       else if (mc && derated > 0) {
-        marginC = derated - mc.tc;
-        marginPct = marginC / derated * 100;
+        marginC = round6(derated - mc.tc);
+        marginPct = round6(marginC / derated * 100);
         verdict = marginStatus(marginPct);
       }
       return { stale: false, pageId: m.source_page, key: compRefKey(m), name: m.component_name, maxTc: mc ? mc.tc : NaN, maxTa: mc ? mc.ta : null, derated, marginPct, marginC, verdict };
     }
 
-    // Pass/fail summary of a set of data-page components (enabled + with spec).
-    const RESULT_LABEL = { fail: '❌ FAIL', warning: '⚠️ CONDITIONAL PASS', pass: '✅ PASS', none: '尚未判定' };
+    // Pass/fail summary of a set of data-page components (all enabled ones). A component without a spec or
+    // without a reading at the highest Ta may still fail, so nothing is called a pass while one is left.
+    const RESULT_LABEL = { fail: '❌ FAIL', incomplete: '⚠️ 資料不完整', warning: '⚠️ CONDITIONAL PASS', pass: '✅ PASS', none: '尚未判定' };
     function summarizeComponents(comps) {
-      const judged = comps.filter(c => !c.disabled && c.tc_derated > 0);
-      const evaluated = judged.filter(c => c.calc.status !== 'none');
+      const listed = comps.filter(c => !c.disabled && !c.calc.blank);
+      const evaluated = listed.filter(c => c.calc.status !== 'none');
       const fails = evaluated.filter(c => c.calc.status === 'fail');
       const warns = evaluated.filter(c => c.calc.status === 'warn');
-      const status = fails.length ? 'fail' : warns.length ? 'warning' : evaluated.length ? 'pass' : 'none';
+      const gaps = listed.filter(c => c.calc.gap);
+      const nGap = kind => gaps.filter(c => c.calc.gap === kind).length;
+      const status = fails.length ? 'fail' : !evaluated.length ? 'none' : gaps.length ? 'incomplete' : warns.length ? 'warning' : 'pass';
       return {
         status, label: RESULT_LABEL[status],
-        total: judged.length, nEvaluated: evaluated.length,
-        nFail: fails.length, nWarn: warns.length, unmeasured: judged.length - evaluated.length,
+        total: listed.length, nEvaluated: evaluated.length,
+        nPass: evaluated.filter(c => c.calc.status === 'pass' && !c.calc.gap).length,
+        nFail: fails.length, nWarn: warns.length, unmeasured: nGap('unmeasured'), noSpec: nGap('spec'), noTop: nGap('top'),
         flagged: [...fails, ...warns],          // Fail first, then Warning
+        gaps,
       };
     }
     function summaryCountsText(sm) {
@@ -8410,12 +8432,19 @@
       if (sm.nFail) parts.push(`${sm.nFail} Fail`);
       if (sm.nWarn) parts.push(`${sm.nWarn} Warning`);
       if (sm.unmeasured) parts.push(`${sm.unmeasured} 未量測`);
+      if (sm.noTop) parts.push(`${sm.noTop} 最高 Ta 未量測`);
+      if (sm.noSpec) parts.push(`${sm.noSpec} 未填規格`);
       return (parts.length ? parts.join(' · ') + ' / ' : '') + `共 ${sm.total} 顆`;
     }
+    // "PA-1（未填規格）、PA-2（Ta 55°C 未量測）…等 9 顆"; '' when nothing is missing or nothing was measured yet.
+    function summaryGapsText(sm, max = 6) {
+      if (!sm.gaps.length || !sm.nEvaluated) return '';
+      return sm.gaps.slice(0, max).map(c => `${c.component_name}（${gapText(c.calc)}）`).join('、') + (sm.gaps.length > max ? `…等 ${sm.gaps.length} 顆` : '');
+    }
 
-    // Overall result is derived from EVERY enabled data-page component with a
-    // spec — not just the rows hand-picked into the Compliance Summary — so a
-    // Fail on the data page can never be shown as an overall PASS. Each data
+    // Overall result is derived from EVERY enabled data-page component — not
+    // just the rows hand-picked into the Compliance Summary — so a Fail (or a
+    // missing value) on the data page can never be shown as an overall PASS. Each data
     // page is one test condition, so results are also reported per page.
     function computeOverallResult(groups) {
       groups = groups || getDataPageComponentGroups();
@@ -8815,7 +8844,7 @@
     }
     function marginCellHTML(c) {
       if (c.status === 'none') return '—';
-      return `${fmtPct(c.marginPct)}<span class="dt-margin-c">${fmtDeltaC(c.marginC)}</span>`;
+      return `${fmtMargin(c.marginPct)}<span class="dt-margin-c">${fmtDeltaC(c.marginC)}</span>`;
     }
 
     // ── TIM 資料列表 ←「TIM 管理工具」的 TIM 型號目錄（唯讀參照）─────────────────
@@ -9720,7 +9749,7 @@
           if (jump) {
             const kind = jump.dataset.sumJump;
             const hit = dataPageStats(d).rows.find(x => !x.calc.disabled && (
-              kind === 'nospec' ? !(x.calc.derated > 0) : x.calc.derated > 0 && x.calc.status === kind));
+              kind === 'nospec' ? !(x.calc.derated > 0) : kind === 'top' ? x.calc.gap === 'top' : x.calc.derated > 0 && x.calc.status === kind));
             if (hit) flashDataRow(hit.ri);
             return;
           }
@@ -10272,7 +10301,7 @@
       if (st === 'disabled') return '<span class="csm-badge csm-badge-off">斷線 N/A</span>';
       if (st === 'none') return `<span class="csm-badge csm-badge-none">${c.tc_derated > 0 ? '未量測' : '無 Spec'}</span>`;
       const label = st === 'fail' ? '❌ Fail' : st === 'warn' ? '⚠️ Warning' : '✔ Pass';
-      return `<span class="csm-badge csm-badge-${st}" title="最差 Margin ${fmtPct(w.marginPct)}（${fmtDeltaC(w.marginC)}）@ Ta ${w.ta}°C">${label}<span class="csm-badge-val">${fmtPct(w.marginPct)} @${w.ta}°C</span></span>`;
+      return `<span class="csm-badge csm-badge-${st}" title="最差 Margin ${fmtMargin(w.marginPct)}（${fmtDeltaC(w.marginC)}）@ Ta ${w.ta}°C">${label}<span class="csm-badge-val">${fmtMargin(w.marginPct)} @${w.ta}°C</span></span>`;
     }
 
     function showComponentSelectModal(preCheckedNames, onConfirm) {
@@ -11087,14 +11116,14 @@
           <tr>
             <td class="concl-readonly" style="text-align:left;">${escHtml(pp.name)}</td>
             <td class="concl-verdict-cell concl-overall-${pp.status}"><span class="concl-overall-value">${pp.label}</span></td>
-            <td class="concl-readonly concl-count">${escHtml(summaryCountsText(pp))}</td>
+            <td class="concl-readonly concl-count">${escHtml(summaryCountsText(pp))}${summaryGapsText(pp) ? `<span class="concl-sub">缺：${escHtml(summaryGapsText(pp))}</span>` : ''}</td>
           </tr>`).join('');
       const conditionTable = overall.perPage.length ? `
           <div class="concl-section">
             <div class="concl-section-title">Result by Test Condition</div>
             <div class="concl-table-wrap">
               <table class="concl-table">
-                <thead><tr><th style="width:46%">Test Condition（數據頁）</th><th style="width:22%">Result</th><th style="width:32%">Fail / Warning / 未量測</th></tr></thead>
+                <thead><tr><th style="width:46%">Test Condition（數據頁）</th><th style="width:22%">Result</th><th style="width:32%">Fail / Warning / 缺資料</th></tr></thead>
                 <tbody>${conditionRows}</tbody>
               </table>
             </div>
@@ -11108,7 +11137,7 @@
             <td class="concl-readonly" style="text-align:left;">${escHtml(v.name) || '—'}</td>
             <td class="concl-readonly">${fmt1(v.maxTc)}${v.maxTa !== null ? `<span class="concl-sub">@ Ta ${v.maxTa}°C</span>` : ''}</td>
             <td class="concl-readonly">${fmt1(v.derated)}</td>
-            <td class="${mCls}" style="text-align:center;font-weight:600;">${fmtPct(v.marginPct)}${isNaN(v.marginC) ? '' : `<span class="concl-sub">${fmtDeltaC(v.marginC)}</span>`}</td>
+            <td class="${mCls}" style="text-align:center;font-weight:600;">${fmtMargin(v.marginPct)}${isNaN(v.marginC) ? '' : `<span class="concl-sub">${fmtDeltaC(v.marginC)}</span>`}</td>
             <td class="${vd.cls} concl-verdict-cell">${vd.label}</td>
             <td class="concl-del-cell"><button class="concl-del-btn" data-comp-del="${i}" title="移除此元件">✕</button></td>
           </tr>`;
@@ -11124,7 +11153,7 @@
       // one component; each group can be added at once; the box can be closed
       // (remembered on this page) and reopened from the button below the table.
       const chip = c => `<button type="button" class="concl-chip concl-chip-${c.calc.status}" data-add-key="${escapeAttr(compRefKey(c))}"
-            title="${c.calc.status === 'fail' ? 'Fail' : 'Warning'}：最差 Margin ${fmtPct(c.calc.worst && c.calc.worst.marginPct)} @ Ta ${c.calc.worst ? c.calc.worst.ta : '—'}°C — 點擊加入">
+            title="${c.calc.status === 'fail' ? 'Fail' : 'Warning'}：最差 Margin ${fmtMargin(c.calc.worst && c.calc.worst.marginPct)} @ Ta ${c.calc.worst ? c.calc.worst.ta : '—'}°C — 點擊加入">
             ${c.calc.status === 'fail' ? '❌' : '⚠️'} ${escHtml(c.component_name)}</button>`;
       const unlistedHint = (unlistedCount && !d.flag_hint_hidden)
         ? `<div class="concl-hint" id="concl-flag-hint">
@@ -11301,8 +11330,8 @@
         groups.forEach(g => summarizeComponents(g.components).flagged.forEach(c => {
           const where = groups.length > 1 ? `（${conditionName(g)}）` : '';
           const desc = c.calc.status === 'fail'
-            ? `改善 ${c.component_name}${where} 散熱並重測（目前 Margin ${fmtPct(c.calc.worst.marginPct)}）`
-            : `追蹤 ${c.component_name}${where} 溫度餘裕（Margin ${fmtPct(c.calc.worst.marginPct)}）`;
+            ? `改善 ${c.component_name}${where} 散熱並重測（目前 Margin ${fmtMargin(c.calc.worst.marginPct)}）`
+            : `追蹤 ${c.component_name}${where} 溫度餘裕（Margin ${fmtMargin(c.calc.worst.marginPct)}）`;
           const key = c.component_name + where;
           if (!d.actions.some(a => String(a.description || '').includes(key)) && !fresh.some(a => a.description.includes(key))) fresh.push({ description: desc, owner, due_date: dueStr });
         }));
@@ -11736,11 +11765,11 @@
       const groups = getDataPageComponentGroups();
       const all = groups.flatMap(g => g.components);
       const overall = computeOverallResult(groups);
-      const statusColor = st => st === 'pass' ? '#15803d' : st === 'warning' ? '#a16207' : st === 'fail' ? '#b91c1c' : 'rgba(15,23,42,0.45)';
+      const statusColor = st => st === 'pass' ? '#15803d' : st === 'warning' || st === 'incomplete' ? '#a16207' : st === 'fail' ? '#b91c1c' : 'rgba(15,23,42,0.45)';
       const oColor = statusColor(overall.status);
-      const oBg = overall.status === 'pass' ? 'rgba(34,197,94,0.10)' : overall.status === 'warning' ? 'rgba(250,204,21,0.14)'
+      const oBg = overall.status === 'pass' ? 'rgba(34,197,94,0.10)' : overall.status === 'warning' || overall.status === 'incomplete' ? 'rgba(250,204,21,0.14)'
         : overall.status === 'fail' ? 'rgba(239,68,68,0.10)' : 'rgba(15,23,42,0.03)';
-      const oBorder = overall.status === 'pass' ? 'rgba(34,197,94,0.35)' : overall.status === 'warning' ? 'rgba(202,138,4,0.35)'
+      const oBorder = overall.status === 'pass' ? 'rgba(34,197,94,0.35)' : overall.status === 'warning' || overall.status === 'incomplete' ? 'rgba(202,138,4,0.35)'
         : overall.status === 'fail' ? 'rgba(239,68,68,0.35)' : 'rgba(15,23,42,0.10)';
 
       const thStyle = 'text-align:center;font-family:&apos;JetBrains Mono&apos;,monospace;font-size:9px;font-weight:500;letter-spacing:0.04em;word-spacing:0px;color:#ffffff;background:#0B3D7A;padding:5px 6px;border:1px solid rgba(255,255,255,0.3);';
@@ -11766,11 +11795,11 @@
       const conditionHtml = overall.perPage.length ? `<div>
           <div style="${secTitle}">Result by Test Condition</div>
           <div style="border:1px solid #C2DFF8;"><table style="width:100%;border-collapse:collapse;">
-            <thead><tr><th style="${thStyle}text-align:left;width:46%;">Test Condition（數據頁）</th><th style="${thStyle}width:22%;">Result</th><th style="${thStyle}">Fail / Warning / 未量測</th></tr></thead>
+            <thead><tr><th style="${thStyle}text-align:left;width:46%;">Test Condition（數據頁）</th><th style="${thStyle}width:22%;">Result</th><th style="${thStyle}">Fail / Warning / 缺資料</th></tr></thead>
             <tbody>${overall.perPage.map(pp => `<tr>
               <td style="${tdLeft}">${escHtml(pp.name)}</td>
               <td style="${tdStyle}font-weight:700;color:${statusColor(pp.status)};">${pp.label}</td>
-              <td style="${tdStyle}color:rgba(15,23,42,0.65);">${escHtml(summaryCountsText(pp))}</td>
+              <td style="${tdStyle}color:rgba(15,23,42,0.65);">${escHtml(summaryCountsText(pp))}${summaryGapsText(pp) ? sub('缺：' + escHtml(summaryGapsText(pp))) : ''}</td>
             </tr>`).join('')}</tbody></table></div>
         </div>` : '';
 
@@ -11785,7 +11814,7 @@
             <td style="${tdLeft}">${escHtml(v.name) || '—'}</td>
             <td style="${tdStyle}">${fmt1(v.maxTc)}${v.maxTa !== null ? sub('@ Ta ' + v.maxTa + '°C') : ''}</td>
             <td style="${tdStyle}">${fmt1(v.derated)}</td>
-            <td style="${tdStyle}font-weight:600;${mColor}">${fmtPct(v.marginPct)}${isNaN(v.marginC) ? '' : sub(fmtDeltaC(v.marginC))}</td>
+            <td style="${tdStyle}font-weight:600;${mColor}">${fmtMargin(v.marginPct)}${isNaN(v.marginC) ? '' : sub(fmtDeltaC(v.marginC))}</td>
             <td style="${tdStyle}font-weight:600;${vd.pdf}">${vd.label}</td>
           </tr>`);
         });
@@ -11945,7 +11974,7 @@
               : c.status === 'warn' ? 'background:rgba(243,156,18,0.10);color:#F39C12;'
               : c.status === 'fail' ? 'background:rgba(231,76,60,0.08);color:#E74C3C;' : '';
             const marginHtml = c.status === 'none' ? '—'
-              : `${fmtPct(c.marginPct)}<div style="font-size:${fs - 2}px;font-weight:500;opacity:0.85;line-height:1.2;">${fmtDeltaC(c.marginC)}</div>`;
+              : `${fmtMargin(c.marginPct)}<div style="font-size:${fs - 2}px;font-weight:500;opacity:0.85;line-height:1.2;">${fmtDeltaC(c.marginC)}</div>`;
             const tcTxt = isNaN(c.tc) ? '—' : escHtml(numStr(c.raw));
             return `<td style="${tdStyle}text-align:center;">${tcTxt}</td><td style="${tdStyle}text-align:center;font-weight:600;${marginBg}">${marginHtml}</td>`;
           }).join('');
@@ -12616,13 +12645,14 @@
     function dataPageStats(d) {
       const tas = d.ta_conditions || [];
       const rows = (d.components || []).map((c, ri) => ({ c, ri, calc: computeComponent(c, tas) }));
-      const n = { total: rows.length, pass: 0, warn: 0, fail: 0, unmeasured: 0, noSpec: 0, off: 0 };
+      const n = { total: rows.length, pass: 0, warn: 0, fail: 0, unmeasured: 0, noSpec: 0, noTop: 0, off: 0 };
       let worst = null, hottest = null;
       rows.forEach(x => {
         if (x.calc.disabled) { n.off++; return; }
         if (!(x.calc.derated > 0)) n.noSpec++;
         else if (x.calc.status === 'none') n.unmeasured++;
         else n[x.calc.status]++;
+        if (x.calc.gap === 'top') n.noTop++;
         const w = x.calc.worst;
         if (w && (!worst || w.marginPct < worst.cell.marginPct)) worst = { x, cell: w };
         const m = x.calc.maxCell;
@@ -12643,12 +12673,13 @@
       if (s.n.warn) parts.push(chip('dt-sum-warn', `⚠ ${s.n.warn} Warning`, 'warn'));
       if (s.n.fail) parts.push(chip('dt-sum-fail', `❌ ${s.n.fail} Fail`, 'fail'));
       if (s.n.unmeasured) parts.push(chip('', `未量測 ${s.n.unmeasured}`, 'none'));
+      if (s.n.noTop) parts.push(chip('', `最高 Ta 未量測 ${s.n.noTop}`, 'top'));
       if (s.n.noSpec) parts.push(chip('', `未填規格 ${s.n.noSpec}`, 'nospec'));
       if (s.n.off) parts.push(chip('', `斷線 ${s.n.off}`));
       if (s.worst) {
         const w = s.worst.cell;
         parts.push('<span class="dt-sum-sep"></span>',
-          `<span class="dt-sum-item">最小 Margin：<b class="dt-sum-link" data-sum-row="${s.worst.x.ri}">${nm(s.worst.x)}</b> ${fmtPct(w.marginPct)}（${fmtDeltaC(w.marginC)} @ ${w.ta}°C）</span>`);
+          `<span class="dt-sum-item">最小 Margin：<b class="dt-sum-link" data-sum-row="${s.worst.x.ri}">${nm(s.worst.x)}</b> ${fmtMargin(w.marginPct)}（${fmtDeltaC(w.marginC)} @ ${w.ta}°C）</span>`);
       }
       if (s.hottest) {
         const h = s.hottest.cell;
@@ -12882,6 +12913,7 @@
             <button type="button" class="sim-modal-tool-btn" id="lg-change">更換檔案</button>
             <input type="file" id="lg-file" accept=".csv,.txt,.tsv,.dat,text/csv,text/plain" style="display:none">
           </div>
+          ${st.parsed.fahrenheit ? `<div class="tool-row"><span class="tool-warn">⚠ 檔案中 ${st.parsed.fahrenheit} 個通道的單位是 °F，已換算成 °C（以下數值都是 °C）</span></div>` : ''}
           <div class="tool-row">
             <label>填入 <select class="tool-select" id="lg-ta">${tas.map(t => `<option value="ta_${t}"${'ta_' + t === st.taKey ? ' selected' : ''}>Ta = ${t}°C</option>`).join('')}</select></label>
             ${existing ? `<span class="tool-warn">此 Ta 已有 ${existing} 筆數值，將被覆蓋</span>` : ''}
@@ -13147,19 +13179,21 @@
       groups.forEach((g, i) => {
         const pp = overall.perPage[i];
         const pageData = state.pages[g.pageIdx].data;
-        const pass = pp.nEvaluated - pp.nFail - pp.nWarn;
-        const counts = [`${pass} Pass`];
+        const counts = [`${pp.nPass} Pass`];
         if (pp.nWarn) counts.push(`${pp.nWarn} Warning`);
         if (pp.nFail) counts.push(`${pp.nFail} Fail`);
         if (pp.unmeasured) counts.push(`${pp.unmeasured} 顆未量測`);
+        if (pp.noTop) counts.push(`${pp.noTop} 顆最高 Ta 未量測`);
+        if (pp.noSpec) counts.push(`${pp.noSpec} 顆未填規格`);
         let s = `【${pp.name}】Ta = ${g.tas.join(' / ')}°C，量測 ${pp.total} 顆元件：${counts.join('、')}。`;
         let worst = null;
         g.components.forEach(c => { const w = c.calc.worst; if (!c.disabled && w && (!worst || w.marginPct < worst.w.marginPct)) worst = { c, w }; });
-        if (worst) s += `最小 Margin 為 ${worst.c.component_name} ${fmtPct(worst.w.marginPct)}（${fmtDeltaC(worst.w.marginC)} @ Ta ${worst.w.ta}°C）。`;
+        if (worst) s += `最小 Margin 為 ${worst.c.component_name} ${fmtMargin(worst.w.marginPct)}（${fmtDeltaC(worst.w.marginC)} @ Ta ${worst.w.ta}°C）。`;
         const maxTa = g.tas.length ? Math.max(...g.tas) : null;
         const pw = maxTa !== null ? machinePowerText(pageData, maxTa) : '';
         if (pw) s += `整機功耗 ${pw} @ Ta ${maxTa}°C。`;
         s += `判定：${pp.label}。`;
+        if (summaryGapsText(pp)) s += `缺：${summaryGapsText(pp)}。`;
         lines.push(s);
       });
       state.pages.forEach(p => {
@@ -13178,6 +13212,7 @@
         const warnOnly = uniq(warns).filter(n => !fails.includes(n));
         if (fails.length) s += `；${uniq(fails).join('、')} 超過 Derated Spec，需改善散熱設計後重測`;
         if (warnOnly.length) s += `；${warnOnly.join('、')} Margin 低於 ${MARGIN_PASS_PCT}%，建議持續追蹤`;
+        if (overall.nEvaluated && overall.gaps.length) s += `；${overall.gaps.length} 顆元件資料不完整，補齊後才能完整判定`;
         lines.push(s + '。');
       }
       return lines;
@@ -13309,8 +13344,8 @@
           const w = c.calc.worst;
           const prefix = c.component_name + (groups.length > 1 ? `（${conditionName(g)}）` : '') + '：';
           const text = c.calc.status === 'fail'
-            ? `Tc ${fmt1(w.tc)}°C @ Ta ${w.ta}°C 超過 Derated Spec ${fmt1(c.tc_derated)}°C（Margin ${fmtPct(w.marginPct)}，${fmtDeltaC(w.marginC)}）`
-            : `Margin ${fmtPct(w.marginPct)}（${fmtDeltaC(w.marginC)} @ Ta ${w.ta}°C），低於 ${MARGIN_PASS_PCT}% 建議值`;
+            ? `Tc ${fmt1(w.tc)}°C @ Ta ${w.ta}°C 超過 Derated Spec ${fmt1(c.tc_derated)}°C（Margin ${fmtMargin(w.marginPct)}，${fmtDeltaC(w.marginC)}）`
+            : `Margin ${fmtMargin(w.marginPct)}（${fmtDeltaC(w.marginC)} @ Ta ${w.ta}°C），低於 ${MARGIN_PASS_PCT}% 建議值`;
           out.push({ prefix, line: prefix + text });
         });
       });
@@ -13536,7 +13571,8 @@
         const judged = s.n.pass + s.n.warn + s.n.fail + s.n.unmeasured;
         if (s.n.fail) return { cls: 'fail', text: '❌' + s.n.fail, title: `${s.n.fail} Fail${s.n.warn ? ' · ' + s.n.warn + ' Warning' : ''}` };
         if (s.n.warn) return { cls: 'warn', text: '⚠' + s.n.warn, title: `${s.n.warn} Warning` };
-        if (judged && s.n.unmeasured) return { cls: '', text: `${judged - s.n.unmeasured}/${judged}`, title: `已量測 ${judged - s.n.unmeasured} / ${judged} 顆` };
+        const listed = s.rows.filter(x => !x.calc.disabled && !x.calc.blank), done = listed.filter(x => !x.calc.gap).length;
+        if (judged && done < listed.length) return { cls: '', text: `${done}/${listed.length}`, title: `資料完整 ${done} / ${listed.length} 顆（其餘未填規格或未量測）` };
         if (judged) return { cls: 'pass', text: '✓', title: '全部 Pass' };
         return null;
       }
@@ -13549,6 +13585,7 @@
       if (page.type === 'conclusion') {
         const s = computeOverallResult();
         if (s.status === 'none') return null;
+        if (s.status === 'incomplete') return { cls: 'warn', text: '缺' + s.gaps.length, title: `資料不完整：${summaryGapsText(s)}` };
         return { cls: s.status === 'warning' ? 'warn' : s.status, text: s.status === 'fail' ? 'FAIL' : s.status === 'warning' ? 'COND' : 'PASS', title: s.label };
       }
       if (page.type === 'image' && !(d.images || []).some(im => im && im.url_or_base64)) return { cls: '', text: '空', title: '尚未放入圖片' };
@@ -13989,7 +14026,7 @@
         $hpGrid.innerHTML = '<div class="hp-no-match">沒有符合條件的報告</div>';
         return;
       }
-      const RESULT_SHORT = { pass: '✓ PASS', warning: '⚠ CONDITIONAL', fail: '✕ FAIL' };
+      const RESULT_SHORT = { pass: '✓ PASS', warning: '⚠ CONDITIONAL', incomplete: '⚠ 資料不完整', fail: '✕ FAIL' };
       $hpGrid.innerHTML = list.map(r => {
         const dg = hpCache.digests.get(r.id);
         const sm = digestResult(dg);

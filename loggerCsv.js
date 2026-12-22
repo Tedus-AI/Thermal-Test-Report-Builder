@@ -99,9 +99,18 @@
     return m ? m[1].replace(/\s+/g, '') : '';
   }
 
+  const FAHRENHEIT = /^(?:°\s*|deg\s*)?F$/i;
+  /** Unit written in the cells themselves ("185.0 °F"), or ''. */
+  function cellUnit(cell) {
+    const m = stripQuotes(cell).match(/\d\s*(°\s*[CF]|℃|deg\s*[CF]|[CF])$/i);
+    return m ? m[1].replace(/\s+/g, '') : '';
+  }
+
   /**
    * parse(text) → { channels:[{ col, name, unit }], rows:[{ t, v:[…per channel] }],
-   *                 timeMode:'time'|'index', timeHeader, delimiter, error? }
+   *                 timeMode:'time'|'index', timeHeader, delimiter, fahrenheit, error? }
+   * Channels recorded in °F (header, units row or cells) are converted: rows are always °C.
+   * `fahrenheit` = how many channels were converted; their `unit` is '°C', the name stays as in the file.
    */
   function parse(text) {
     const lines = String(text || '').replace(/^﻿/, '').split(/\r\n|\n|\r/).filter(l => l.trim() !== '');
@@ -163,7 +172,8 @@
       const v = data.slice(0, 30).map(r => cellNumber(r[ci], commaDecimal));
       return v.length >= 3 && v.every((x, i) => i === 0 || x - v[i - 1] === 1) && v.every(Number.isInteger);
     };
-    const channels = [];
+    const channels = [], fahrenheit = new Set();
+    const celsius = ch => (fahrenheit.has(ch.col) ? v => Math.round((v - 32) / 1.8 * 1e6) / 1e6 : v => v);
     for (let ci = 0; ci < width; ci++) {
       if (ci === timeCol || ci === elapsedCol) continue;
       if (SKIP_HEADER.test(names[ci])) continue;
@@ -171,7 +181,11 @@
       const errs = data.filter(r => ERROR_TOKEN.test(stripQuotes(r[ci]))).length;
       if (nums === 0 || (nums + errs) < data.length * 0.6) continue;
       if (isIndexLike(ci)) continue;
-      channels.push({ col: ci, name: names[ci] || ('CH' + (channels.length + 1)), unit: unitOf(names[ci]) || (unitsRow && unitsRow[ci]) || '' });
+      const sample = data.find(r => !isNaN(cellNumber(r[ci], commaDecimal)));
+      const unit = unitOf(names[ci]) || (unitsRow && unitsRow[ci]) || cellUnit(sample[ci]);
+      const f = FAHRENHEIT.test(unit);
+      if (f) fahrenheit.add(ci);
+      channels.push({ col: ci, name: names[ci] || ('CH' + (channels.length + 1)), unit: f ? '°C' : unit });
     }
     if (!channels.length) return { error: '找不到溫度通道欄位', channels: [], rows: [] };
 
@@ -186,12 +200,12 @@
       } else if (elapsedCol >= 0) {
         t = cellNumber(r[elapsedCol], commaDecimal) * elapsedScale;
       }
-      return { t, v: channels.map(ch => cellNumber(r[ch.col], commaDecimal)) };
+      return { t, v: channels.map(ch => celsius(ch)(cellNumber(r[ch.col], commaDecimal))) };
     });
     const timed = rows.filter(r => !isNaN(r.t)).length;
     const timeMode = (timeCol >= 0 || elapsedCol >= 0) && timed >= rows.length * 0.8 ? 'time' : 'index';
     return {
-      channels, rows, timeMode, delimiter: delim,
+      channels, rows, timeMode, delimiter: delim, fahrenheit: fahrenheit.size,
       timeHeader: timeCol >= 0 ? names[timeCol] : elapsedCol >= 0 ? names[elapsedCol] : '',
     };
   }
